@@ -3,18 +3,24 @@
 //
 // Registered for three documented Claude Code hook events:
 //   SessionStart       records how the session began (startup, resume, clear, compact)
-//   UserPromptSubmit   (1) first message: sends the prompt's TEXT only if it is the first message
-//                      of a session that began fresh and whose transcript holds no model turn
-//                      before it (Ruling 3);
+//   UserPromptSubmit   (1) first message: notes that a session began fresh with no model turn
+//                      before this prompt (Ruling 3); nothing is sent yet;
 //                      (2) every turn: commits to the prompt (salted) and sends ONLY the commitment
-//   Stop               every turn: commits to the model's reply and sends only the commitment
+//   Stop               (1) end of the first turn: sends the first message's TEXT only if Claude
+//                      Code's own transcript marks it typed by a person (origin.kind "human" or
+//                      turnOrigin "human"). A session another session started opens with that
+//                      session's brief, marked turnOrigin "sdk"; it is not sent. Without the
+//                      mark nothing is sent: this gate fails closed. The host's <system-reminder>
+//                      blocks are removed from the text first;
+//                      (2) every turn: commits to the model's reply and sends only the commitment
 //
 // Every-turn capture is the person's own switch (off by default, turned on in ORIGIN). The text
 // and salt of each turn stay in ~/.origin/turns/<session>.jsonl (mode 0600) on this machine, so
 // the person alone can later reveal a turn and anyone can check it against its commitment.
 //
 // What a capture establishes: a turn by this role at this position of a Claude Code session, at
-// ORIGIN's server time. Never who composed the text.
+// ORIGIN's server time, and for the first message that Claude Code marked it typed by a person.
+// Never who composed the text: a person can type or paste anything.
 //
 // It never blocks or changes your prompt: it prints nothing, always exits 0, and each request
 // gives up after 6 seconds (the hook itself is capped at 10). Failures go to ~/.origin/hook.log.
@@ -27,9 +33,10 @@
 // ~/.origin/claude-code-token.
 
 import { createHash, randomBytes } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const dir = join(homedir(), '.origin');
 const stateDir = join(dir, 'claude-code-sessions');
@@ -62,7 +69,7 @@ const textOf = (content) =>
   typeof content === 'string' ? content : Array.isArray(content) ? content.filter((b) => b?.type === 'text').map((b) => b.text).join('\n') : '';
 // A human prompt, as opposed to a tool result the host files under the user role.
 const isHumanPrompt = (e) =>
-  (e.type === 'user' || e.message?.role === 'user') &&
+  (e.type === 'user' || e.message?.role === 'user') && !e.isMeta &&
   (typeof e.message?.content === 'string' || (Array.isArray(e.message?.content) && e.message.content.some((b) => b?.type === 'text')));
 
 /** The model's reply since the last human prompt: its text blocks, in order. */
@@ -118,6 +125,36 @@ async function sendTurn(sid, state, role, text) {
   appendFileSync(join(turnsDir, `${sid}.jsonl`), JSON.stringify({ sequence, role, salt_b64, canonical, commitment, event_id: r.json?.event_id, at: new Date().toISOString() }) + '\n', { mode: 0o600 });
 }
 
+// The host adds text of its own to a prompt (<system-reminder> blocks), and a session another
+// session started opens with that session's brief rather than anything a person typed. Neither is
+// the person's idea, so neither is recorded (found 30 Oct 2026: such briefs had been recorded).
+// The host's own mark on a transcript record: typed by a person (Claude Code writes origin.kind
+// "human" and turnOrigin "human" for a typed prompt, turnOrigin "sdk" for a session's brief).
+export const markedTypedByPerson = (e) => e?.origin?.kind === 'human' || e?.turnOrigin === 'human';
+
+// Returns the typed text, '' when nothing is left, or null for a session started by a session.
+export function personTyped(prompt) {
+  const text = String(prompt ?? '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+  if (/^(Background \(from the session that started this one\)|<cross-session-message\b|Another Claude session sent a message)/m.test(text)) return null;
+  if (/\bsession_position:\s*first_message_no_prior_model_turn\b/.test(text)) return null;
+  return text;
+}
+
+/** The session's first prompt, sent only on Claude Code's own mark that a person typed it. Fails closed. */
+async function sendFirstMessage(sid, state, entries) {
+  const i = entries.findIndex(isHumanPrompt);
+  const first = entries[i];
+  if (!first) return void (state.declined = 'no first message in the transcript');
+  if (entries.slice(0, i).some(isAssistant)) return void (state.declined = 'model turns precede this message');
+  if (!markedTypedByPerson(first)) return void (state.declined = `not marked typed by a person (turnOrigin ${first.turnOrigin ?? 'absent'})`);
+  const typed = personTyped(textOf(first.message?.content));
+  if (typed === null) return void (state.declined = 'a brief from another session');
+  if (!typed) return void (state.declined = 'no typed text');
+  const r = await post({ host: 'claude-code', host_session_id: sid, session_source: state.source, prior_model_turns: 0, prompt: typed });
+  if (r.ok) Object.assign(state, { sent: true, idea_id: r.json?.idea_id });
+  else if (r.status !== 403) log(`first message refused (${r.status}): ${r.text.slice(0, 200)}`);
+}
+
 async function main() {
   if (process.env.ORIGIN_AMBIENT === 'off' || existsSync(join(dir, 'ambient-off'))) return;
   const input = await readStdin();
@@ -144,15 +181,12 @@ async function main() {
 
   if (input.hook_event_name === 'UserPromptSubmit') {
     const prompt = String(input.prompt ?? '');
-    // (1) First message, with its text (Ruling 3).
-    if (!state.sent && !state.declined) {
+    // (1) First message (Ruling 3): only note it here. Whether a person typed it is read from the
+    // transcript at the end of the turn, when Claude Code has written the record and its mark.
+    if (!state.sent && !state.declined && !state.pending_first) {
       if (state.source !== 'startup' && state.source !== 'clear') state.declined = 'session did not start fresh';
       else if (transcript(input.transcript_path).some(isAssistant)) state.declined = 'model turns precede this message';
-      else {
-        const r = await post({ host: 'claude-code', host_session_id: sid, session_source: state.source, prior_model_turns: 0, prompt });
-        if (r.ok) Object.assign(state, { sent: true, idea_id: r.json?.idea_id });
-        else if (r.status !== 403) log(`first message refused (${r.status}): ${r.text.slice(0, 200)}`);
-      }
+      else state.pending_first = true;
     }
     // (2) Every turn, as a commitment only.
     if (!state.turns_off) await sendTurn(sid, state, 'human', prompt);
@@ -160,9 +194,19 @@ async function main() {
   }
 
   if (input.hook_event_name === 'Stop') {
-    if (!state.turns_off) await sendTurn(sid, state, 'model', lastModelReply(transcript(input.transcript_path)));
+    const entries = transcript(input.transcript_path);
+    if (state.pending_first) {
+      state.pending_first = false;
+      await sendFirstMessage(sid, state, entries);
+    }
+    if (!state.turns_off) await sendTurn(sid, state, 'model', lastModelReply(entries));
     return save();
   }
 }
 
-main().catch((e) => log(`error: ${e?.message ?? e}`)).finally(() => process.exit(0));
+// Run as the hook; importing the file (tests) only exposes personTyped.
+const isMain = () => { try { return realpathSync(resolve(process.argv[1] ?? '')) === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; } };
+export function runHook() {
+  return main().catch((e) => log(`error: ${e?.message ?? e}`)).finally(() => process.exit(0));
+}
+if (isMain()) runHook();

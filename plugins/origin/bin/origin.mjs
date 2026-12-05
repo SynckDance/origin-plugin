@@ -96,10 +96,23 @@ async function collect({ until, announce = false } = {}) {
   return 'pending';
 }
 
+/** Ask the site which account and project this computer's connection records into, and save it. */
+async function learnIdentity(c) {
+  const r = await fetch(`${c.url}/api/pair/whoami`, { headers: { authorization: `Bearer ${c.token}` }, signal: AbortSignal.timeout(8000) }).catch(() => null);
+  if (!r?.ok) return c;
+  const who = await r.json().catch(() => null);
+  if (!who?.account) return c;
+  const next = { ...c, account: who.account, project_name: who.project_name ?? c.project_name ?? null };
+  writeSecret(configPath, next);
+  return next;
+}
+
 async function status() {
-  const c = readJson(configPath);
+  let c = readJson(configPath);
   const pending = readJson(pairingPath);
   const lines = [];
+  // Computers paired before 0.1.3 never saved the account; ask the site once.
+  if (c?.token && !c.account) c = await learnIdentity(c);
   if (c?.token) {
     lines.push(`Connected to the ORIGIN account ${c.account ?? '(account not recorded; run /origin:connect again to see it)'}, recording into ${c.project_name ?? 'its project'}, at ${c.url}, since ${c.paired_at ?? 'an earlier pairing'}.`);
     lines.push('If that is not your account, run /origin:disconnect at once and revoke it on the site.');
