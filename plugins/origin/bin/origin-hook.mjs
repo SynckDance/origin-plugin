@@ -33,7 +33,7 @@
 // ~/.origin/claude-code-token.
 
 import { createHash, randomBytes } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -54,14 +54,70 @@ async function readStdin() {
   return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
 }
 
-function transcript(path) {
-  if (!path || !existsSync(path)) return [];
-  const out = [];
-  for (const line of readFileSync(path, 'utf8').split('\n')) {
-    if (!line.trim()) continue;
-    try { out.push(JSON.parse(line)); } catch {}
+// A transcript can pass a gigabyte, past the longest string JavaScript allows (found 5 Dec 2026:
+// reading it whole failed at every turn end and loaded the file into memory). So it is read one
+// line at a time: from the head for the first message, from the tail for the model's last reply.
+const CHUNK = 1 << 20;
+const entryOf = (line) => { if (!line.trim()) return null; try { return JSON.parse(line); } catch { return null; } };
+
+function* entriesFromHead(path) {
+  let fd;
+  try { fd = openSync(path, 'r'); } catch { return; }
+  try {
+    const buf = Buffer.alloc(CHUNK);
+    let rest = [];
+    for (let pos = 0, n; (n = readSync(fd, buf, 0, CHUNK, pos)) > 0; pos += n) {
+      let start = 0;
+      for (let nl; (nl = buf.indexOf(10, start)) !== -1 && nl < n; start = nl + 1) {
+        const line = Buffer.concat([...rest, buf.subarray(start, nl)]).toString('utf8');
+        rest = [];
+        const e = entryOf(line);
+        if (e) yield e;
+      }
+      if (start < n) rest.push(Buffer.from(buf.subarray(start, n)));
+    }
+    const e = entryOf(Buffer.concat(rest).toString('utf8'));
+    if (e) yield e;
+  } finally { closeSync(fd); }
+}
+
+function* entriesFromTail(path) {
+  let fd;
+  try { fd = openSync(path, 'r'); } catch { return; }
+  try {
+    let rest = Buffer.alloc(0);
+    for (let pos = fstatSync(fd).size; pos > 0;) {
+      const len = Math.min(CHUNK, pos);
+      pos -= len;
+      const chunk = Buffer.alloc(len);
+      readSync(fd, chunk, 0, len, pos);
+      const data = Buffer.concat([chunk, rest]);
+      let end = data.length;
+      for (let nl; end > 0 && (nl = data.lastIndexOf(10, end - 1)) !== -1; end = nl) {
+        const e = entryOf(data.subarray(nl + 1, end).toString('utf8'));
+        if (e) yield e;
+      }
+      rest = Buffer.from(data.subarray(0, end));
+    }
+    const e = entryOf(rest.toString('utf8'));
+    if (e) yield e;
+  } finally { closeSync(fd); }
+}
+
+/** True if the transcript holds a model turn. Stops at the first one. */
+function hasModelTurn(path) {
+  for (const e of entriesFromHead(path)) if (isAssistant(e)) return true;
+  return false;
+}
+
+/** The session's first human prompt, and whether a model turn came before it. */
+function firstPrompt(path) {
+  let modelFirst = false;
+  for (const e of entriesFromHead(path)) {
+    if (isHumanPrompt(e)) return { first: e, modelFirst };
+    if (isAssistant(e)) modelFirst = true;
   }
-  return out;
+  return { first: null, modelFirst };
 }
 
 const isAssistant = (e) => e.type === 'assistant' || e.message?.role === 'assistant';
@@ -72,11 +128,14 @@ const isHumanPrompt = (e) =>
   (e.type === 'user' || e.message?.role === 'user') && !e.isMeta &&
   (typeof e.message?.content === 'string' || (Array.isArray(e.message?.content) && e.message.content.some((b) => b?.type === 'text')));
 
-/** The model's reply since the last human prompt: its text blocks, in order. */
-function lastModelReply(entries) {
-  let start = 0;
-  entries.forEach((e, i) => { if (isHumanPrompt(e)) start = i + 1; });
-  return entries.slice(start).filter(isAssistant).map((e) => textOf(e.message?.content)).filter(Boolean).join('\n');
+/** The model's reply since the last human prompt: its text blocks, in order. Read from the tail. */
+function lastModelReply(path) {
+  const texts = [];
+  for (const e of entriesFromTail(path)) {
+    if (isHumanPrompt(e)) break;
+    if (isAssistant(e)) texts.push(textOf(e.message?.content));
+  }
+  return texts.reverse().filter(Boolean).join('\n');
 }
 
 // JCS for {kind, role, text}: keys already in sorted order, string values only.
@@ -141,11 +200,10 @@ export function personTyped(prompt) {
 }
 
 /** The session's first prompt, sent only on Claude Code's own mark that a person typed it. Fails closed. */
-async function sendFirstMessage(sid, state, entries) {
-  const i = entries.findIndex(isHumanPrompt);
-  const first = entries[i];
+async function sendFirstMessage(sid, state, path) {
+  const { first, modelFirst } = firstPrompt(path);
   if (!first) return void (state.declined = 'no first message in the transcript');
-  if (entries.slice(0, i).some(isAssistant)) return void (state.declined = 'model turns precede this message');
+  if (modelFirst) return void (state.declined = 'model turns precede this message');
   if (!markedTypedByPerson(first)) return void (state.declined = `not marked typed by a person (turnOrigin ${first.turnOrigin ?? 'absent'})`);
   const typed = personTyped(textOf(first.message?.content));
   if (typed === null) return void (state.declined = 'a brief from another session');
@@ -185,7 +243,7 @@ async function main() {
     // transcript at the end of the turn, when Claude Code has written the record and its mark.
     if (!state.sent && !state.declined && !state.pending_first) {
       if (state.source !== 'startup' && state.source !== 'clear') state.declined = 'session did not start fresh';
-      else if (transcript(input.transcript_path).some(isAssistant)) state.declined = 'model turns precede this message';
+      else if (hasModelTurn(input.transcript_path)) state.declined = 'model turns precede this message';
       else state.pending_first = true;
     }
     // (2) Every turn, as a commitment only.
@@ -194,12 +252,12 @@ async function main() {
   }
 
   if (input.hook_event_name === 'Stop') {
-    const entries = transcript(input.transcript_path);
+    // The transcript is read only when there is something to send.
     if (state.pending_first) {
       state.pending_first = false;
-      await sendFirstMessage(sid, state, entries);
+      await sendFirstMessage(sid, state, input.transcript_path);
     }
-    if (!state.turns_off) await sendTurn(sid, state, 'model', lastModelReply(entries));
+    if (!state.turns_off) await sendTurn(sid, state, 'model', lastModelReply(input.transcript_path));
     return save();
   }
 }
